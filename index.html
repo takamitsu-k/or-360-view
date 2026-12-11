@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>360°ビュー</title>
+  <link rel="stylesheet" href="pannellum.css">
+  <script src="pannellum.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; font-family: -apple-system, "Hiragino Sans", sans-serif; }
+    #panorama { position: absolute; inset: 0 0 56px 0; }
+
+    /* 下の写真番号ボタン */
+    #nav {
+      position: absolute; left: 0; right: 0; bottom: 0; height: 56px;
+      display: flex; gap: 6px; align-items: center; justify-content: center;
+      overflow-x: auto; padding: 0 8px; background: #111; box-sizing: border-box;
+    }
+    #nav button {
+      flex: 0 0 auto; min-width: 44px; height: 40px; border: 1px solid #444; border-radius: 6px;
+      background: #222; color: #ddd; font-size: 15px; cursor: pointer;
+    }
+    #nav button.active { background: #fff; color: #000; border-color: #fff; }
+
+    /* 移動用の矢印（ストリートビュー風） */
+    .sv-arrow {
+      width: 64px; height: 64px; border-radius: 50%; cursor: pointer;
+      background: rgba(0, 0, 0, .35); border: 3px solid rgba(255, 255, 255, .9);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, .5); box-sizing: border-box;
+      display: flex; align-items: center; justify-content: center;
+      transition: background .15s;
+    }
+    .sv-arrow:hover { background: rgba(255, 255, 255, .35); }
+    .sv-arrow svg { width: 34px; height: 34px; pointer-events: none; }
+    .sv-arrow .sv-label {
+      position: absolute; top: 100%; margin-top: 6px; left: 50%; transform: translateX(-50%);
+      white-space: nowrap; color: #fff; font-size: 13px; text-shadow: 0 1px 3px #000;
+      opacity: 0; transition: opacity .15s; pointer-events: none;
+    }
+    .sv-arrow:hover .sv-label, .edit .sv-arrow .sv-label { opacity: 1; }
+
+    /* 編集モード */
+    #cross { display: none; }
+    .edit #cross {
+      display: block; position: absolute; left: 50%; top: calc(50% - 28px);
+      width: 36px; height: 36px; margin: -18px 0 0 -18px; pointer-events: none; z-index: 5;
+    }
+    #cross::before, #cross::after { content: ""; position: absolute; background: #ff3b30; }
+    #cross::before { left: 17px; top: 0; width: 2px; height: 36px; }
+    #cross::after  { top: 17px; left: 0; height: 2px; width: 36px; }
+    #panel {
+      display: none; position: absolute; top: 10px; right: 10px; z-index: 6; width: 260px;
+      background: rgba(20, 20, 20, .92); color: #eee; border-radius: 10px; padding: 12px;
+      font-size: 13px; line-height: 1.5; box-sizing: border-box;
+    }
+    .edit #panel { display: block; }
+    #panel h2 { margin: 0 0 6px; font-size: 15px; }
+    #panel p { margin: 0 0 8px; color: #bbb; }
+    #panel select, #panel button { font-size: 14px; padding: 4px 8px; border-radius: 6px; }
+    #panel .row { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+    #panel ul { list-style: none; margin: 0 0 8px; padding: 0; }
+    #panel li { display: flex; justify-content: space-between; align-items: center; padding: 2px 0; }
+    #panel li.warn { color: #ffb340; }
+    #panel hr { border: 0; border-top: 1px solid #444; margin: 8px 0; }
+    #panel .primary { background: #0a84ff; color: #fff; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="panorama"></div>
+  <div id="cross"></div>
+  <nav id="nav" aria-label="写真の切り替え"></nav>
+
+  <div id="panel">
+    <h2>矢印の編集（写真 <span id="curNo"></span>）</h2>
+    <p>赤い十字を、次の撮影地点の床に合わせてから「ここに置く」を押してください。</p>
+    <div class="row">
+      <label>移動先 <select id="dest"></select></label>
+      <button class="primary" id="addBtn">ここに置く</button>
+    </div>
+    <ul id="list"></ul>
+    <hr>
+    <div class="row">
+      <button id="exportBtn">hotspots.json を保存</button>
+      <button id="resetBtn">下書き破棄</button>
+    </div>
+    <div class="row"><button id="copyBtn">内容をコピー</button><span id="copyMsg"></span></div>
+    <textarea id="jsonOut" readonly style="display:none;width:100%;height:90px;font-size:11px;box-sizing:border-box"></textarea>
+    <p>編集内容はこのブラウザに自動で下書き保存されます。仕上がったら保存したファイルを or-360-view フォルダに置いてください。</p>
+  </div>
+
+  <script>
+    var COUNT = 9;
+    var EDIT = /[?&]edit\b/.test(location.search);
+    var DRAFT_KEY = 'or360-hotspots-draft';
+    var ids = [];
+    for (var i = 1; i <= COUNT; i++) ids.push(String(i).padStart(2, '0'));
+
+    // links: { "01": [ {to:"02", yaw:..., pitch:...}, ... ], ... }
+    var links = {};
+    var viewer = null;
+
+    var ARROW_SVG = '<svg viewBox="0 0 24 24"><path d="M4 15 L12 7 L20 15" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    function arrowTooltip(div, args) {
+      div.innerHTML = ARROW_SVG + '<span class="sv-label">' + args.label + '</span>';
+    }
+
+    // 到着時の向き：移動先の写真で「元の地点へ戻る矢印」の反対側を向く
+    function arrivalYaw(from, to) {
+      var back = (links[to] || []).filter(function (l) { return l.to === from; })[0];
+      if (!back) return undefined;
+      var y = back.yaw + 180;
+      return y > 180 ? y - 360 : y;
+    }
+
+    function buildScenes() {
+      var scenes = {};
+      ids.forEach(function (id) {
+        scenes[id] = {
+          type: 'equirectangular',
+          panorama: 'img/' + id + '.jpg',
+          hotSpots: (links[id] || []).map(function (l, n) {
+            var hs = {
+              id: id + '-' + n,
+              pitch: l.pitch, yaw: l.yaw,
+              type: 'scene', sceneId: l.to,
+              cssClass: 'sv-arrow',
+              createTooltipFunc: arrowTooltip,
+              createTooltipArgs: { label: '写真 ' + Number(l.to) + ' へ' }
+            };
+            var ty = arrivalYaw(id, l.to);
+            if (ty !== undefined) { hs.targetYaw = ty; hs.targetPitch = 0; }
+            return hs;
+          })
+        };
+      });
+      return scenes;
+    }
+
+    function startViewer(scene, yaw, pitch, hfov) {
+      if (viewer) viewer.destroy();
+      viewer = pannellum.viewer('panorama', {
+        default: {
+          firstScene: scene, autoLoad: true, sceneFadeDuration: 500,
+          yaw: yaw || 0, pitch: pitch || 0, hfov: hfov || 100
+        },
+        scenes: buildScenes()
+      });
+      viewer.on('scenechange', function () { setTimeout(refreshUI, 0); });
+      refreshUI();
+    }
+
+    // 下の番号ボタン
+    var nav = document.getElementById('nav');
+    ids.forEach(function (id) {
+      var b = document.createElement('button');
+      b.textContent = Number(id);
+      b.dataset.scene = id;
+      b.onclick = function () { viewer.loadScene(id); };
+      nav.appendChild(b);
+    });
+
+    function refreshUI() {
+      var cur = viewer.getScene();
+      nav.querySelectorAll('button').forEach(function (b) {
+        b.classList.toggle('active', b.dataset.scene === cur);
+      });
+      if (!EDIT) return;
+      document.getElementById('curNo').textContent = Number(cur);
+      var dest = document.getElementById('dest');
+      var keep = dest.value;
+      dest.innerHTML = '';
+      ids.forEach(function (id) {
+        if (id === cur) return;
+        var o = document.createElement('option');
+        o.value = id; o.textContent = '写真 ' + Number(id);
+        dest.appendChild(o);
+      });
+      if (keep && keep !== cur) dest.value = keep;
+      var list = document.getElementById('list');
+      list.innerHTML = '';
+      (links[cur] || []).forEach(function (l, n) {
+        var li = document.createElement('li');
+        var hasBack = (links[l.to] || []).some(function (b) { return b.to === cur; });
+        if (!hasBack) li.className = 'warn';
+        li.innerHTML = '<span>→ 写真 ' + Number(l.to) + (hasBack ? '' : '（戻り矢印なし）') + '</span>';
+        var del = document.createElement('button');
+        del.textContent = '削除';
+        del.onclick = function () {
+          links[cur].splice(n, 1);
+          saveDraftAndReload();
+        };
+        li.appendChild(del);
+        list.appendChild(li);
+      });
+      if (!(links[cur] || []).length) list.innerHTML = '<li style="color:#888">この写真にはまだ矢印がありません</li>';
+    }
+
+    function saveDraftAndReload() {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(links));
+      startViewer(viewer.getScene(), viewer.getYaw(), viewer.getPitch(), viewer.getHfov());
+    }
+
+    if (EDIT) {
+      document.body.classList.add('edit');
+      document.getElementById('addBtn').onclick = function () {
+        var cur = viewer.getScene();
+        var to = document.getElementById('dest').value;
+        links[cur] = (links[cur] || []).filter(function (l) { return l.to !== to; });
+        links[cur].push({
+          to: to,
+          yaw: Math.round(viewer.getYaw() * 10) / 10,
+          pitch: Math.round(viewer.getPitch() * 10) / 10
+        });
+        saveDraftAndReload();
+      };
+      document.getElementById('exportBtn').onclick = function () {
+        var blob = new Blob([JSON.stringify(links, null, 2) + '\n'], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'hotspots.json';
+        a.click();
+      };
+      document.getElementById('copyBtn').onclick = function () {
+        var text = JSON.stringify(links, null, 2);
+        var ta = document.getElementById('jsonOut');
+        ta.value = text; ta.style.display = 'block'; ta.select();
+        var msg = document.getElementById('copyMsg');
+        var ok = function () { msg.textContent = 'コピーしました'; };
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(ok, function () { document.execCommand('copy') && ok(); });
+        else if (document.execCommand('copy')) ok();
+      };
+      document.getElementById('resetBtn').onclick = function () {
+        if (!confirm('下書きを破棄して hotspots.json の内容に戻しますか？')) return;
+        localStorage.removeItem(DRAFT_KEY);
+        location.reload();
+      };
+    }
+
+    fetch('hotspots.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : {}; })
+      .catch(function () { return {}; })
+      .then(function (data) {
+        links = data || {};
+        if (EDIT) {
+          var draft = localStorage.getItem(DRAFT_KEY);
+          if (draft) { try { links = JSON.parse(draft); } catch (e) {} }
+        }
+        startViewer('01');
+      });
+  </script>
+</body>
+</html>
